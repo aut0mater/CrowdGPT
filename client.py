@@ -2362,7 +2362,7 @@ def _optimizer_8bit_available(backend):
 def _rocm_profile():
     if train_backend != "ROCM":
         return {}
-    info = {"gfx": "", "arch_supported": None, "bf16": False, "bnb8": False,
+    info = {"gfx": "", "arch_supported": None, "bf16": False, "bf16_emulated": False, "bnb8": False,
             "budget_gb": memory_config.get("ram_gb")}
     try:
         props = torch.cuda.get_device_properties(0)
@@ -2373,8 +2373,9 @@ def _rocm_profile():
             a == gfx_base or a.startswith(gfx_base) for a in archs)
     except Exception:
         pass
-    try: info["bf16"] = bool(torch.cuda.is_bf16_supported())
+    try: info["bf16"] = bool(_pick_autocast("ROCM")[0])
     except Exception: pass
+    info["bf16_emulated"] = bool(_bf16_emulated_rocm() and not info["bf16"])
     info["bnb8"] = bool(_bnb_optimizer_works())
     return info
 
@@ -2394,9 +2395,9 @@ def _bytes_per_block_params():
             + DIM * (N_KV_HEADS * HEAD_DIM) + DIM * DIM + DIM * 2
             + DIM * MLP_HIDDEN + DIM * MLP_HIDDEN + MLP_HIDDEN * DIM)
 
-def estimate_vram_bytes(bs, sl, u8):
+def estimate_vram_bytes(bs, sl, u8, bf16_head=False):
     per_block = _bytes_per_block_params(); head_params = VOCAB_SIZE * DIM
-    head_bytes  = head_params * (4 + 4 + (2 if u8 else 8))
+    head_bytes  = head_params * (4 + 4 + (2 if u8 else 8)) + (VOCAB_SIZE * DIM * 2 if bf16_head else 0)
     blocks = N_LAYERS * per_block; opt_state_per_param = 2 if u8 else 8
     block_bytes = blocks * (4 + 4 + opt_state_per_param)
     act = N_LAYERS * bs * sl * DIM * 4 + bs * sl * (DIM * 12 + MLP_HIDDEN * 3) * 4; loss = bs * LOSS_CHUNK * VOCAB_SIZE * 4
@@ -3695,8 +3696,17 @@ def _attn_flash_metal(q, k, v):
         return o.transpose(1, 2)
     return _attn_sdpa_chunkbwd(q, k, v) if _SDPA_GQA else _attn_sdpa(q, k, v)
 
-def _attn_chunked(q, k, v, cs=64):
-    """Causal attention in 64-row query chunks with an fp32 softmax."""
+def _attn_chunked(q, k, v, cs=None):
+    """Causal attention in query chunks with an fp32 softmax.
+
+    ``cs`` is the query-chunk size in rows; it defaults to ``_rocm_chunk_cs()``.
+    64 everywhere except RDNA2 (gfx103x), where a larger chunk wins: it amortizes
+    a backward that is launch-bound [dominated by launching many small GPU
+    kernels rather than doing math], and the chunk's score block must fit RDNA2's
+    Infinity Cache [its large on-die L3]. cs=64 was tuned on Apple MPS and a
+    2 GB MX250. Exact for any cs.
+    """
+    if cs is None: cs = _rocm_chunk_cs()
     nh = q.size(1); k = _expand_kv_heads(k, nh); v = _expand_kv_heads(v, nh)
     T = q.size(2); chunks = []
     for i in range(0, T, cs):
@@ -3764,6 +3774,10 @@ def _attn_default_order(device):
     if _is_directml_device(device): return ["sdpa_host"]
     if device.type == 'cuda' and getattr(torch.version, 'hip', None):
         if os.environ.get('CROWDGPT_ROCM_SDPA', _rocm_sdpa_default()) != '0': return ["sdpa", "chunked"]
+        # Chunked-preferred. RDNA2 (gfx103x) keeps SDPA as a fallback: the win is
+        # measured on gfx1030, so an unmeasured part that fails the setup check
+        # still has SDPA to drop to instead of erroring. gfx115x is chunked-only.
+        if _rocm_gfx().startswith("gfx103"): return ["chunked", "sdpa"]
         return ["chunked"]
     # MPS: SDPA's own backward is 77 ms of 84 per block; same forward, chunked backward.
     # flash_metal goes first where its shader compiles: +3.7% over sdpa_chunkbwd end to end
@@ -3909,29 +3923,88 @@ class GroupedQueryAttention(nn.Module):
                 o = _ATTN_KERNELS[nxt](q, k, v)
         return self.wo(o.transpose(1, 2).contiguous().view(B, T, C))
 
-    def _chunked_attn(self, q, k, v, T, cs=64):
+    def _chunked_attn(self, q, k, v, T, cs=None):
         return _attn_chunked(q, k, v, cs)
 
 _ROCM_SDPA_DEFAULT = None
+_ROCM_GFX = None
+_ROCM_CHUNK_CS = None
+
+def _rocm_gfx():
+    """The training device's ROCm target, bare and lower-cased ("gfx1030"), or "" if
+    there is no ROCm GPU. gcnArchName carries a feature suffix ("gfx1030:sramecc+:
+    xnack-"); the suffix is stripped so callers can match the target exactly.
+    Probed only on a ROCm/HIP build with no non-CUDA training device selected, so
+    CPU/MPS work never initializes a CUDA context just to size a chunk."""
+    global _ROCM_GFX
+    if _ROCM_GFX is not None: return _ROCM_GFX
+    dev = globals().get("train_device")
+    if dev is not None and getattr(dev, "type", None) != "cuda": return ""
+    if not getattr(torch.version, "hip", None): return ""
+    try:
+        idx = dev.index if dev is not None and getattr(dev, "index", None) is not None else 0
+        _ROCM_GFX = str(getattr(torch.cuda.get_device_properties(idx), "gcnArchName", "") or "").split(":")[0].strip().lower()
+    except Exception: _ROCM_GFX = ""
+    return _ROCM_GFX
+
+def _rocm_chunk_cs():
+    """Chunk size for `_attn_chunked` on this ROCm part (64 off ROCm).
+
+    The kernel is exact for any cs; cs only trades kernel-launch count against
+    wasted causal-diagonal work and the per-chunk score block [B, H, cs, S] fp32
+    (64 MiB at cs=256, bs=2, sl=2048). RDNA2's Infinity Cache [its large on-die
+    L3] is the binding constraint: cs=256's block fits the 128 MB (gfx1030) but
+    spills the 32 MB (gfx1032, RX 6600 XT) and 16 MB (gfx1034, RX 6500 XT), where
+    cs=128's 32 MiB block fits. Measured on gfx1030 (PRO V620, bs=2, sl=2048,
+    fp32): chunked cs=256 is +15% end to end over the SDPA `math` backend [the
+    naive fallback that materializes the full S×S score matrix] (1685 -> 1940
+    tok/s); cs=64 - the historical default, tuned on Apple MPS and a 2 GB MX250 -
+    is launch-bound and a regression there. Only gfx1030 is measured; the other
+    dies are cache-size heuristics. `CROWDGPT_ATTN_CHUNK` overrides.
+    """
+    global _ROCM_CHUNK_CS
+    if _ROCM_CHUNK_CS is not None: return _ROCM_CHUNK_CS
+    cs = 0
+    try: cs = int(os.environ.get("CROWDGPT_ATTN_CHUNK", "0") or 0)
+    except ValueError: cs = 0
+    if cs <= 0:
+        gfx = _rocm_gfx()
+        if gfx.startswith(("gfx1030", "gfx1031")): cs = 256    # Navi 21: 128 MB Infinity Cache (gfx1030 measured)
+        elif gfx.startswith("gfx103"): cs = 128                # smaller-cache RDNA2 (32 MB gfx1032 down to 16 MB gfx1034)
+        else: cs = 64
+    _ROCM_CHUNK_CS = cs
+    return cs
 
 def _rocm_sdpa_default():
     """Whether to try SDPA before the manual chunked attention on ROCm.
 
-    gfx115x (Strix Halo / RDNA3.5 APUs) has no enabled AOTriton flash or
-    memory-efficient backend, so SDPA falls back to the math kernel. Measured on
-    a Radeon 890M (gfx1150), bs4 sl512: 4.79 s/step with SDPA vs 4.09 s/step with
-    the chunked kernel, and 16.8 ms vs 6.3 ms for the attention op alone. Other
+    gfx115x (Strix Halo / RDNA3.5 APUs) has no enabled AOTriton [Triton-compiled
+    fused-attention kernels] flash or memory-efficient backend, so SDPA falls
+    back to the `math` kernel [the naive, unfused path]. Measured on a Radeon
+    890M (gfx1150), bs4 sl512: 4.79 s/step with SDPA vs 4.09 s/step with the
+    chunked kernel, and 16.8 ms vs 6.3 ms for the attention op alone. RDNA2
+    (gfx103x) also prefers the chunked kernel - it beats the SDPA `math` backend
+    there too - but keeps SDPA as a fallback (see `_attn_default_order`). Other
     ROCm parts keep SDPA. `CROWDGPT_ROCM_SDPA` overrides either way.
     """
     global _ROCM_SDPA_DEFAULT
     if _ROCM_SDPA_DEFAULT is not None: return _ROCM_SDPA_DEFAULT
     val = "1"
-    try:
-        gfx = str(torch.cuda.get_device_properties(0).gcnArchName or "")
-        if gfx.startswith("gfx115"): val = "0"
-    except Exception: pass
+    gfx = _rocm_gfx()
+    if gfx.startswith("gfx115"): val = "0"
+    elif gfx.startswith("gfx103"): val = "0"   # RDNA2: chunked first, SDPA kept as fallback
     _ROCM_SDPA_DEFAULT = val
     return val
+
+def _bf16_emulated_rocm():
+    """True on ROCm GPUs where bf16 is software-emulated rather than native: RDNA1/RDNA2
+    (`gfx10xx` — gfx1010..gfx1036) has no bf16 arithmetic in the ISA, so rocBLAS emulates the
+    GEMMs and every bf16 elementwise op pays convert overhead. Measured on gfx1030 (PRO V620,
+    ROCm 6.4, full-model fwd+bwd): emulated-bf16 autocast runs ~5x slower than fp32 end-to-end
+    (the convert tax on non-GEMM ops is larger than the 1.4-1.8x raw-GEMM gap), so autocast-bf16
+    is skipped there by default. RDNA3 (`gfx11xx`) and CDNA (`gfx9xx`) have native bf16.
+    `CROWDGPT_AUTOCAST=bf16` forces bf16 anyway; `=fp32` forces fp32 everywhere."""
+    return _rocm_gfx().startswith("gfx10")
 
 class SwiGLU(nn.Module):
     def __init__(self):
@@ -4132,6 +4205,7 @@ class SotaGPT(nn.Module):
                  u8_override=None, act_bytes_override=None, force_head_cpu=False, optim_offload=False):
         super().__init__()
         self.main_device = device; self.accel_device = device; self.cpu_device  = torch.device('cpu'); self.backend_name = bn
+        self._bf16_head_cache = None
         is_cpu = (device is None) or (device.type == 'cpu')
         if gpu_layers is None:
             u8 = u8_override if u8_override is not None else (
@@ -4154,7 +4228,8 @@ class SotaGPT(nn.Module):
         self.cache_streamed_params = False
         if not is_cpu and self.gpu_layers < N_LAYERS:
             try:
-                spare = memory_config["ram_gb"] * 1024 ** 3 - estimate_vram_bytes(bs, sl, _u8)
+                ua = _pick_autocast(bn)[0]
+                spare = memory_config["ram_gb"] * 1024 ** 3 - estimate_vram_bytes(bs, sl, _u8, bf16_head=ua)
                 self.cache_streamed_params = spare > 2.5 * 1024 ** 3
             except Exception:
                 self.cache_streamed_params = False
@@ -4181,6 +4256,7 @@ class SotaGPT(nn.Module):
         self._place_head(); self.engram.table.to(self.engram_device)
 
     def _place_head(self):
+        self._bf16_head_cache = None   # the head moved: any cached GPU cast is now stale memory
         head_dev = self.main_device if self.head_on_gpu else self.cpu_device
         self.wte.to(head_dev); self.lm_head.to(head_dev); self.ln_f.to(self.main_device)
 
@@ -4212,7 +4288,35 @@ class SotaGPT(nn.Module):
     def head_weight(self, dtype=None):
         w = self.lm_head.weight
         if w.device != self.main_device: return w.to(self.main_device, dtype=dtype) if dtype is not None else w.to(self.main_device)
-        if dtype is not None and w.dtype != dtype: return w.to(dtype)
+        if dtype is not None and w.dtype != dtype:
+            if dtype is torch.bfloat16:
+                # Persistent BF16 copy of the tied head: the fp32 master only
+                # changes at window end, so recasting 233M params every
+                # micro-step is waste. `_version` bumps on in-place updates
+                # (copy_/torch optimizers); _NonFiniteGuard.step clears this
+                # explicitly for kernels that may not bump it (8-bit AdamW).
+                # Plain `w.to(dtype)` result (not detached): grads must flow
+                # to the fp32 master through the cast.
+                version = getattr(w, "_version", None)
+                cache = getattr(self, "_bf16_head_cache", None)
+                if version is not None and cache is not None:
+                    cver, ctensor = cache
+                    if cver == version and ctensor.device == w.device and ctensor.dtype == torch.bfloat16:
+                        return ctensor
+                dev_type = getattr(self.main_device, "type", None)
+                if dev_type == "cuda":
+                    try:
+                        free = torch.cuda.mem_get_info(self.main_device)[0]
+                    except Exception:
+                        return w.to(dtype)
+                    if free < 2 * VOCAB_SIZE * DIM * 2: return w.to(dtype)
+                elif dev_type != "cpu":
+                    return w.to(dtype)
+                cast = w.to(dtype)
+                if version is not None:
+                    self._bf16_head_cache = (version, cast)
+                return cast
+            return w.to(dtype)
         return w
 
     def embed(self, idx, head_w=None):
@@ -5734,6 +5838,7 @@ def _sync_replica_weights(primary, replicas):
     src_params = list(primary.parameters())
     devs = set()
     for rep in replicas:
+        rep._bf16_head_cache = None   # .data.copy_ does not bump _version; drop the stale cast
         for sp, rp in zip(src_params, rep.parameters()):
             rp.data.copy_(sp.data, non_blocking=True)
             if rp.device.type in ("cuda", "xpu"):
@@ -6382,6 +6487,8 @@ class _NonFiniteGuard:
             oe.step(); oe.zero_grad(set_to_none=True)
             if active:
                 phase("weight update complete")
+            if hasattr(model, "_bf16_head_cache"):
+                model._bf16_head_cache = None
             self.applied += 1
             return True
         self.skipped += 1
@@ -6889,8 +6996,14 @@ def _write_delta_file(path, header_bytes, model, iw_bf16, engram_arrays, level=6
 
 def _pick_autocast(backend):
     if backend in ("DIRECTML", "CPU"): return False, None
+    force = (os.environ.get("CROWDGPT_AUTOCAST") or "auto").strip().lower()
+    if force == "fp32": return False, None
     try:
-        if backend in ("CUDA", "ROCM") and torch.cuda.is_available() and torch.cuda.is_bf16_supported(): return True, torch.bfloat16
+        if backend in ("CUDA", "ROCM") and torch.cuda.is_available():
+            # ROCm gfx10xx (RDNA1/2): bf16 "works" but is emulated and far slower than
+            # fp32; prefer fp32 unless bf16 is explicitly forced via CROWDGPT_AUTOCAST.
+            skip = backend == "ROCM" and force != "bf16" and _bf16_emulated_rocm()
+            if not skip and torch.cuda.is_bf16_supported(): return True, torch.bfloat16
         if backend == "XPU" and hasattr(torch, "xpu") and torch.xpu.is_bf16_supported(): return True, torch.bfloat16
     except Exception: pass
     return False, None
@@ -7810,8 +7923,9 @@ def _do_backend_setup(selected_backend, vram_gb, emit):
     emit('meta', {'backend': train_backend}); emit('log', f"Backend: {train_backend} ({train_device})")
     _use_ticked_gpus()
     auto_detect_vram_budget(); memory_config["auto_gb"] = memory_config["ram_gb"]; apply_vram_override(vram_gb)
-    global _MX250_ATTN_DEVICE, _LOW_VRAM_INDEX
+    global _MX250_ATTN_DEVICE, _LOW_VRAM_INDEX, _ROCM_GFX, _ROCM_CHUNK_CS, _ROCM_SDPA_DEFAULT
     _MX250_ATTN_DEVICE = None; _LOW_VRAM_INDEX = None
+    _ROCM_GFX = None; _ROCM_CHUNK_CS = None; _ROCM_SDPA_DEFAULT = None
     low_vram = None
     if train_backend == "CUDA":
         low_vram = _low_vram_reason(vram_gb, torch.cuda.get_device_name(train_device))
@@ -7847,8 +7961,10 @@ def _do_backend_setup(selected_backend, vram_gb, emit):
         emit('log', "MX250 vocabulary test OK: loss and tied-weight gradients checked.")
     if train_backend == "ROCM":
         prof = _rocm_profile()
-        emit('log', "ROCm profile: gfx=%s arch_supported=%s bf16=%s bnb8=%s budget=%.2f GB" % (
-            prof.get("gfx") or "?", prof.get("arch_supported"), prof.get("bf16"), prof.get("bnb8"), memory_config["ram_gb"]))
+        emit('log', "ROCm profile: gfx=%s arch_supported=%s bf16=%s%s bnb8=%s budget=%.2f GB" % (
+            prof.get("gfx") or "?", prof.get("arch_supported"), prof.get("bf16"),
+            " (emulated - preferring fp32)" if prof.get("bf16_emulated") else "",
+            prof.get("bnb8"), memory_config["ram_gb"]))
 
 def _check_updates_between_rounds(emit, stop=None, resume=lambda: True):
     """Install a newer release and restart. The task that just ended is usually still uploading, and a restart

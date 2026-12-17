@@ -56,6 +56,14 @@ class ProjectionTests(unittest.TestCase):
         self.assertEqual(out["tokensPerDayAtThisSize"], 172_800_000)
         self.assertAlmostEqual(out["roundHours"], round(500 * 2048 / 1000.0 / 3600, 2))
 
+    def test_parse_compare_dtype_rejects_duplicates_and_unknowns(self):
+        import bench_throughput
+
+        self.assertEqual(bench_throughput.parse_compare_dtype("bf16,fp32"), ["bf16", "fp32"])
+        for spec in ("bf16,bf16", "bf16", "bf16,int8", ""):
+            with self.assertRaises(SystemExit, msg=spec):
+                bench_throughput.parse_compare_dtype(spec)
+
     def test_projection_is_linear_in_devices(self):
         import bench_throughput
 

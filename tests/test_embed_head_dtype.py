@@ -56,6 +56,29 @@ class EmbedHeadDtypeTest(unittest.TestCase):
             "from its pool mates in a bf16 cohort",
         )
 
+    def test_bf16_head_weight_is_cached_until_the_master_changes(self):
+        self.model.lm_head = torch.nn.Linear(8, 32, bias=False)
+        self.model.wte.weight = self.model.lm_head.weight
+        first = C.SotaGPT.head_weight(self.model, torch.bfloat16)
+        second = C.SotaGPT.head_weight(self.model, torch.bfloat16)
+        self.assertIs(first, second)
+        self.assertEqual(first.dtype, torch.bfloat16)
+        self.assertTrue(torch.equal(first, self.model.wte.weight.to(torch.bfloat16)))
+        with torch.no_grad():
+            self.model.wte.weight.copy_(torch.zeros_like(self.model.wte.weight))
+        third = C.SotaGPT.head_weight(self.model, torch.bfloat16)
+        self.assertIsNot(third, first)
+        self.assertTrue(bool((third == 0).all()))
+
+    def test_non_bf16_head_weight_path_is_unchanged(self):
+        self.model.lm_head = torch.nn.Linear(8, 32, bias=False)
+        self.model.wte.weight = self.model.lm_head.weight
+        w = self.model.wte.weight
+        self.assertIs(C.SotaGPT.head_weight(self.model, torch.float32), w)
+        self.assertIs(C.SotaGPT.head_weight(self.model), w)
+        self.assertIsNot(C.SotaGPT.head_weight(self.model, torch.float16),
+                         C.SotaGPT.head_weight(self.model, torch.float16))
+
     def test_an_fp32_head_copy_is_still_reused(self):
         want = C.SotaGPT.embed(self.model, self.idx)
         got = C.SotaGPT.embed(self.model, self.idx, head_w=self.model.wte.weight)

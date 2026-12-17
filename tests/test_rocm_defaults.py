@@ -33,6 +33,7 @@ def _fake_psutil(total_gb):
 def _cuda(total_gb, free_gb, integrated=False, arch="gfx1150"):
     return SimpleNamespace(
         is_available=lambda: True,
+        is_bf16_supported=lambda: True,
         mem_get_info=lambda idx=0: (int(free_gb * GiB), int(total_gb * GiB)),
         get_device_properties=lambda idx=0: SimpleNamespace(
             total_memory=int(total_gb * GiB), gcnArchName=arch, is_integrated=integrated),
@@ -144,13 +145,15 @@ class RocmSdpaDefaultTests(unittest.TestCase):
     """gfx115x has no enabled flash/mem-efficient backend, and chunked attention is faster."""
 
     def setUp(self):
-        self._saved = (client._ROCM_SDPA_DEFAULT, getattr(client.torch, "cuda", None))
+        self._saved = (client._ROCM_SDPA_DEFAULT, getattr(client.torch, "cuda", None),
+                       client._ROCM_GFX)
 
     def tearDown(self):
-        client._ROCM_SDPA_DEFAULT, client.torch.cuda = self._saved
+        client._ROCM_SDPA_DEFAULT, client.torch.cuda, client._ROCM_GFX = self._saved
 
     def _default(self, arch):
         client._ROCM_SDPA_DEFAULT = None
+        client._ROCM_GFX = None
         client.torch.cuda = _cuda(32.0, 31.0, arch=arch)
         return client._rocm_sdpa_default()
 
@@ -171,6 +174,61 @@ class RocmSdpaDefaultTests(unittest.TestCase):
         self.assertEqual(self._default("gfx1150"), "0")
         client.torch.cuda = _cuda(32.0, 31.0, arch="gfx1100")
         self.assertEqual(client._rocm_sdpa_default(), "0")
+
+
+class RocmBf16GateTests(unittest.TestCase):
+    """`_pick_autocast("ROCM")` skips emulated BF16 on RDNA1/RDNA2 (gfx10xx):
+    those parts have no bf16 ISA math, so fp32 trains far faster there.
+    Native-BF16 arches keep BF16; `CROWDGPT_AUTOCAST` overrides either way;
+    unknown/raising gfx keeps BF16 when the build reports support."""
+
+    def setUp(self):
+        self._saved = (getattr(client.torch, "cuda", None), client.train_device, client._ROCM_GFX)
+        client.train_device = None
+
+    def tearDown(self):
+        client.torch.cuda, client.train_device, client._ROCM_GFX = self._saved
+
+    def _pick(self, arch="gfx1100", env=None, backend="ROCM", cuda=None):
+        client._ROCM_GFX = None
+        client.torch.cuda = cuda if cuda is not None else _cuda(32.0, 31.0, arch=arch)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            if env is None:
+                os.environ.pop("CROWDGPT_AUTOCAST", None)
+            else:
+                os.environ["CROWDGPT_AUTOCAST"] = env
+            return client._pick_autocast(backend)
+
+    def test_gfx10xx_prefers_fp32(self):
+        for arch in ("gfx1000", "gfx1010", "gfx1030", "gfx1036"):
+            self.assertEqual(self._pick(arch), (False, None), arch)
+            self.assertTrue(client._bf16_emulated_rocm(), arch)
+
+    def test_native_arches_keep_bf16(self):
+        for arch in ("gfx1100", "gfx1150", "gfx1201", "gfx906", "gfx942"):
+            self.assertEqual(self._pick(arch), (True, client.torch.bfloat16), arch)
+            self.assertFalse(client._bf16_emulated_rocm(), arch)
+
+    def test_env_overrides_the_arch_logic(self):
+        self.assertEqual(self._pick("gfx1100", env="fp32"), (False, None))
+        self.assertEqual(self._pick("gfx1030", env="bf16"), (True, client.torch.bfloat16))
+        self.assertEqual(self._pick("gfx1100", env="fp32", backend="CUDA"), (False, None))
+
+    def test_unknown_or_failing_gfx_keeps_bf16(self):
+        self.assertEqual(self._pick(""), (True, client.torch.bfloat16))
+        raising = SimpleNamespace(
+            is_available=lambda: True,
+            is_bf16_supported=lambda: True,
+            get_device_properties=lambda idx=0: (_ for _ in ()).throw(RuntimeError("no device")))
+        self.assertEqual(self._pick(cuda=raising), (True, client.torch.bfloat16))
+        self.assertFalse(client._bf16_emulated_rocm())
+
+    def test_bf16_head_planner_term_is_exact(self):
+        want = client.VOCAB_SIZE * client.DIM * 2
+        for u8 in (False, True):
+            got = (client.estimate_vram_bytes(2, 2048, u8, bf16_head=True)
+                   - client.estimate_vram_bytes(2, 2048, u8))
+            self.assertEqual(got, want)
 
 
 class InstallerRocmIndexTests(unittest.TestCase):

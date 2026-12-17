@@ -155,14 +155,14 @@ def window_end(model, client, dev, ob, oe, guard) -> float:
 
 
 def run(model, client, dev, backend, sl: int, bs: int, steps: int, warmup: int, loss_chunk: int,
-        accum: int = 1) -> dict:
+        accum: int = 1, autocast=None) -> dict:
     """Throughput of the client's training loop.
 
     The client steps the optimizer once per ``accum`` micro-steps. Timing a whole window would
     take minutes, so the micro-steps and one window end are timed apart and each micro-step is
     charged 1/accum of the window end.
     """
-    autocast = client._pick_autocast(backend)
+    autocast = client._pick_autocast(backend) if autocast is None else autocast
     ob, oe = client._build_optimizers(model, 1e-4)
     guard = client._NonFiniteGuard()
     ob.zero_grad(set_to_none=True); oe.zero_grad(set_to_none=True)
@@ -258,6 +258,82 @@ def compare_attention(model, client, dev, backend, sl: int, bs: int, kernels: li
     return {"rounds": rounds, "steps": steps, "warmup": warmup, "runs": runs,
             "kernelsSeen": {k: sorted(v) for k, v in seen.items()},
             "summary": summarize_compare(runs, baseline=kernels[0])}
+
+
+DTYPE_ARMS = ("bf16", "fp16", "fp32")
+
+
+def dtype_autocast(name: str) -> tuple[bool, torch.dtype]:
+    """Literal autocast tuple for a --compare-dtype arm (never routed through
+    ``client._pick_autocast``: that gate is what the arms price around)."""
+    return {"bf16": (True, torch.bfloat16), "fp16": (True, torch.float16),
+            "fp32": (False, None)}[name]
+
+
+def parse_compare_dtype(spec: str) -> list[str]:
+    arms = [a.strip() for a in spec.split(",") if a.strip()]
+    unknown = [a for a in arms if a not in DTYPE_ARMS]
+    if unknown:
+        raise SystemExit(f"--compare-dtype: unknown dtype(s) {', '.join(unknown)}; "
+                         f"known: {', '.join(DTYPE_ARMS)}")
+    if len(arms) < 2 or len(set(arms)) != len(arms):
+        raise SystemExit("--compare-dtype needs at least two distinct dtypes, e.g. bf16,fp16,fp32")
+    return arms
+
+
+def compare_dtype(model, client, dev, backend, sl: int, bs: int, dtypes: list[str], *,
+                  rounds: int, steps: int, warmup: int, loss_chunk: int, accum: int = 1) -> dict:
+    """Time each dtype arm ``rounds`` times, interleaved (A B A B), in one process.
+
+    Per arm the attention choice and compiled blocks are reset and rebuilt for
+    that arm's autocast: ``_ATTN_CHOICE`` is keyed by device only and compiled
+    blocks bake the warm-up dtype, so carrying either across arms would time
+    the wrong configuration. The seed is reset per arm so every arm sees the
+    same batches (firstLoss is comparable across arms).
+    """
+    runs = {d: [] for d in dtypes}; first_losses = {d: [] for d in dtypes}
+    # Snapshot the weights: run() applies optimizer updates in place, so without
+    # this every later arm/round starts from weights changed by the arms before
+    # it and firstLoss stops being comparable across arms.
+    snapshot = [p.detach().cpu().clone() for p in model.parameters()]
+    restored = False
+    try:
+        for _ in range(rounds):
+            for arm in dtypes:
+                if restored:
+                    with torch.no_grad():
+                        for p, s in zip(model.parameters(), snapshot):
+                            p.copy_(s)
+                restored = True
+                ac = dtype_autocast(arm)
+                client._reset_attention_choice()
+                torch._dynamo.reset()
+                for block in getattr(model, "blocks", []):
+                    client._set_block_compiled(block, False)
+                client._select_attention(dev, sl, ac)
+                client._apply_block_compile(model, bs, sl, ac)
+                model.zero_grad(set_to_none=True)
+                torch.manual_seed(0)
+                res = run(model, client, dev, backend, sl, bs, steps, warmup, loss_chunk,
+                          accum=accum, autocast=ac)
+                runs[arm].append(res["tokensPerSecond"])
+                first_losses[arm].append(res["firstLoss"])
+    finally:
+        torch._dynamo.reset()
+    return {"rounds": rounds, "steps": steps, "warmup": warmup, "runs": runs,
+            "firstLoss": first_losses,
+            "summary": summarize_compare(runs, baseline=dtypes[0])}
+
+
+def format_compare_dtype(cmp: dict) -> str:
+    lines = [f"{'dtype':16}{'runs (tok/s)':>26}{'median':>10}{'spread':>9}  vs first"]
+    for name, s in cmp["summary"].items():
+        runs = ", ".join(f"{t:.1f}" for t in cmp["runs"][name])
+        first = ", ".join(f"{v:.4f}" for v in cmp.get("firstLoss", {}).get(name, []))
+        verdict = "" if "deltaPct" not in s else \
+            f"{s['deltaPct']:+.1f}%  {'conclusive' if s['conclusive'] else 'inconclusive (within 3x the noise)'}"
+        lines.append(f"{name:16}{runs:>26}{s['median']:10.1f}{s['spread']:9.1f}  {verdict}  firstLoss: {first}")
+    return "\n".join(lines)
 
 
 def format_compare(cmp: dict) -> str:
@@ -447,6 +523,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--compare-attn", default=None, metavar="K1,K2[,...]",
                         help="A/B attention kernels in one process: build once, then interleave the arms "
                              "(--rounds times each) and check each arm ran its kernel; the first is the baseline")
+    parser.add_argument("--compare-dtype", default=None, metavar="D1,D2[,...]",
+                        help="A/B autocast dtypes (bf16/fp16/fp32) in one process: build once, then interleave "
+                             "the arms (--rounds times each); the first is the baseline. Measurement only")
     parser.add_argument("--rounds", type=int, default=2, help="runs per arm with --compare-attn")
     parser.add_argument("--round-steps", type=int, default=500)
     parser.add_argument("--round-seq", type=int, default=2048)
@@ -458,8 +537,11 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["CROWDGPT_ATTN"] = args.attn
     client = load_client_module(REPO)
     kernels = parse_compare_attn(client, args.compare_attn) if args.compare_attn else None
-    steps = args.steps if args.steps is not None else (3 if kernels else 10)
-    warmup = args.warmup if args.warmup is not None else (1 if kernels else 2)
+    dtypes = parse_compare_dtype(args.compare_dtype) if args.compare_dtype is not None else None
+    if kernels and dtypes:
+        raise SystemExit("--compare-attn and --compare-dtype are mutually exclusive")
+    steps = args.steps if args.steps is not None else (3 if (kernels or dtypes) else 10)
+    warmup = args.warmup if args.warmup is not None else (1 if (kernels or dtypes) else 2)
 
     model, dev, backend, cfg = build(args.preset, args.seq, args.batch, args.layers, args.device, args.vram)
     loss_chunk = args.loss_chunk or client.LOSS_CHUNK
@@ -476,6 +558,16 @@ def main(argv: list[str] | None = None) -> int:
         print(format_compare(cmp), file=sys.stderr)
         text = json.dumps({"schema": "ng-throughput-compare-1", "device": str(dev), "backend": backend,
                            "torch": torch.__version__, "config": cfg, "compare": cmp}, indent=2, sort_keys=True)
+        print(text)
+        if args.out:
+            Path(args.out).write_text(text + "\n", encoding="utf-8")
+        return 0
+    if dtypes:
+        cmp = compare_dtype(model, client, dev, backend, cfg["seq"], cfg["batch"], dtypes,
+                            rounds=args.rounds, steps=steps, warmup=warmup, loss_chunk=loss_chunk, accum=accum)
+        print(format_compare_dtype(cmp), file=sys.stderr)
+        text = json.dumps({"schema": "ng-throughput-compare-dtype-1", "device": str(dev), "backend": backend,
+                           "torch": torch.__version__, "config": cfg, "compareDtype": cmp}, indent=2, sort_keys=True)
         print(text)
         if args.out:
             Path(args.out).write_text(text + "\n", encoding="utf-8")
